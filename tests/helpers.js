@@ -35,6 +35,22 @@ async function openApp(opt = {}) {
     sessionStorage.setItem('__seeded', '1');
     Object.keys(p).forEach((k) => localStorage.setItem(k, p[k]));
   }, preset);
+  // speech: 'fake' = giọng máy giả (ghi lại câu được đọc vào window.__spoken), 'none' = trình duyệt không có giọng đọc.
+  if (opt.speech === 'none') await ctx.addInitScript(() => { delete window.speechSynthesis; delete window.SpeechSynthesisUtterance; });
+  if (opt.speech === 'fake') await ctx.addInitScript(() => {
+    window.__spoken = []; let cur = null, t = null;
+    function U(text) { this.text = text; this.lang = ''; this.rate = 1; this.pitch = 1; this.voice = null; }
+    const fin = (u, ev) => { if (u[ev]) u[ev]({ type: ev, error: 'interrupted' }); };
+    const syn = {
+      speaking: false, onvoiceschanged: null,
+      getVoices: () => [{ name: 'Fake US', lang: 'en-US' }, { name: 'Fake GB', lang: 'en-GB' }],
+      speak(u) { window.__spoken.push({ text: u.text, rate: u.rate, pitch: u.pitch, voice: u.voice && u.voice.name }); if (cur) return; cur = u; t = setTimeout(function next() { const x = cur; cur = null; fin(x, 'onend'); }, 20); },
+      cancel() { clearTimeout(t); const x = cur; cur = null; if (x) fin(x, 'onerror'); },
+      pause() {}, resume() {},
+    };
+    Object.defineProperty(window, 'speechSynthesis', { value: syn, configurable: true });
+    window.SpeechSynthesisUtterance = U;
+  });
   const data = opt.data === 'real' ? null : (opt.data || fixtureData());
   if (data) await ctx.route('**/data.js', (r) => r.fulfill({ contentType: 'text/javascript', body: 'window.UNITS=' + JSON.stringify(data.units) + ';window.DAYS=' + JSON.stringify(data.days) + ';' }));
   const page = await ctx.newPage();

@@ -3,13 +3,113 @@ const assert = require('node:assert');
 const { openApp } = require('./helpers');
 const before = (page, a, b) => page.evaluate(([x, y]) => !!(document.querySelector(x).compareDocumentPosition(document.querySelector(y)) & Node.DOCUMENT_POSITION_FOLLOWING), [a, b]);
 
-test('chưa có audio: bài vẫn dùng được, transcript mở sẵn', async () => {
-  const { page, browser, errors } = await openApp({ hash: '#/day/1' });
+const fx = () => require('./helpers').fixtureData();
+const spoken = (page) => page.evaluate(() => window.__spoken.slice());
+
+test('có giọng máy: không hiện thông báo "Chưa có audio", có nút đọc cả đoạn, transcript ẩn chờ mở', async () => {
+  const { page, browser, errors } = await openApp({ speech: 'fake', hash: '#/day/1' });
   try {
-    assert.strictEqual(await page.$$eval('audio', (a) => a.filter((x) => !x.getAttribute('src')).length), 0);
-    assert.ok((await page.textContent('#app')).includes('Chưa có audio'));
+    assert.ok(!(await page.textContent('#app')).includes('Chưa có audio'));
+    assert.strictEqual(await page.$('.no-audio'), null);
+    assert.ok(await page.$('#ttsAll'));
+    assert.ok(!(await page.$eval('#ts', (t) => t.classList.contains('open'))));
+    await page.click('#tsBtn');
     assert.ok(await page.$eval('#ts', (t) => t.classList.contains('open')));
     await page.click('#phT .say'); await page.waitForTimeout(100);
+    assert.deepStrictEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('đọc cả đoạn: đọc từng câu, bỏ nhãn người nói, đổi giọng theo người nói, bấm lại để dừng', async () => {
+  const data = fx();
+  data.days[0].transcript = 'Mai: Hi Tom. Do you like board games?\nTom: Yes, I do! I play them every weekend.\nMai: Great.';
+  const { page, browser, errors } = await openApp({ speech: 'fake', data, hash: '#/day/1' });
+  try {
+    await page.click('#ttsAll');
+    assert.ok((await page.textContent('#ttsAll')).includes('Dừng'));
+    await page.waitForFunction(() => window.__spoken.length >= 5);
+    await page.waitForFunction(() => document.querySelector('#ttsAll').textContent.includes('Đọc cả đoạn'));
+    const s = await spoken(page);
+    assert.deepStrictEqual(s.map((x) => x.text), ['Hi Tom.', 'Do you like board games?', 'Yes, I do!', 'I play them every weekend.', 'Great.']);
+    assert.ok(s.every((x) => !/Mai:|Tom:/.test(x.text)));
+    assert.notDeepStrictEqual([s[0].voice, s[0].pitch], [s[2].voice, s[2].pitch], 'Mai và Tom cần giọng khác nhau');
+    assert.deepStrictEqual([s[0].voice, s[0].pitch], [s[4].voice, s[4].pitch], 'cùng người nói thì cùng giọng');
+    // dừng giữa chừng
+    await page.evaluate(() => { window.__spoken.length = 0; });
+    await page.click('#ttsAll'); await page.click('#ttsAll');
+    await page.waitForTimeout(150);
+    assert.ok((await page.textContent('#ttsAll')).includes('Đọc cả đoạn'));
+    assert.ok((await spoken(page)).length <= 2);
+    assert.deepStrictEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('đọc cả đoạn: nhãn tự giới thiệu "Mia, 14, Australia:" được đọc, dòng không nhãn nói tiếp giọng trước', async () => {
+  const data = fx();
+  data.days[0].transcript = 'Mia, 14, Australia: I love surfing.\nIt is fun.\nLeo, 13, Canada: I play hockey.';
+  const { page, browser } = await openApp({ speech: 'fake', data, hash: '#/day/1' });
+  try {
+    await page.click('#ttsAll');
+    await page.waitForFunction(() => document.querySelector('#ttsAll').textContent.includes('Đọc cả đoạn'));
+    const s = await spoken(page);
+    assert.deepStrictEqual(s.map((x) => x.text), ['Mia, 14, Australia.', 'I love surfing.', 'It is fun.', 'Leo, 13, Canada.', 'I play hockey.']);
+    const v = (x) => x.voice + '/' + x.pitch;
+    assert.strictEqual(v(s[2]), v(s[1]), 'dòng không nhãn nói tiếp giọng Mia');
+    assert.notStrictEqual(v(s[4]), v(s[1]));
+  } finally { await browser.close(); }
+});
+
+test('đọc cả đoạn: tốc độ 0.75× đọc chậm hơn 1×', async () => {
+  const { page, browser } = await openApp({ speech: 'fake', hash: '#/day/1' });
+  try {
+    await page.click('#ttsAll'); await page.waitForFunction(() => window.__spoken.length >= 1); await page.click('#ttsAll');
+    const fast = (await spoken(page))[0].rate;
+    await page.click('#ttsSpd [data-v="0.75"]');
+    await page.evaluate(() => { window.__spoken.length = 0; });
+    await page.click('#ttsAll'); await page.waitForFunction(() => window.__spoken.length >= 1); await page.click('#ttsAll');
+    assert.ok((await spoken(page))[0].rate < fast);
+  } finally { await browser.close(); }
+});
+
+test('ưu tiên giọng máy kể cả khi đã có mp3: cụm từ và bài nghe đều đọc bằng giọng máy', async () => {
+  const data = fx();
+  Object.assign(data.days[0], { audio: 'audio/x.mp3', audio_slow: 'audio/x-slow.mp3', phrase_audio: data.days[0].phrases.map((_, i) => 'audio/p' + i + '.mp3') });
+  const { page, browser } = await openApp({ speech: 'fake', data, hash: '#/day/1' });
+  try {
+    assert.strictEqual(await page.$('#lis'), null);
+    assert.ok(await page.$('#ttsAll'));
+    await page.click('#phT .say'); await page.waitForTimeout(100);
+    assert.strictEqual((await spoken(page)).length, 1);
+    assert.strictEqual(await page.evaluate(() => window.__e8.player.getAttribute('src')), null);
+  } finally { await browser.close(); }
+});
+
+test('Review Skills: có nút đọc cả đoạn bằng giọng máy, không hiện "Chưa có audio"', async () => {
+  const { page, browser } = await openApp({ speech: 'fake', hash: '#/day/10' });
+  try {
+    assert.ok(await page.$('#ttsAll'));
+    assert.ok(!(await page.textContent('#app')).includes('Chưa có audio'));
+    await page.click('#ttsAll'); await page.waitForFunction(() => window.__spoken.length >= 1);
+  } finally { await browser.close(); }
+});
+
+test('máy không có giọng en-US: vẫn đọc, không bật popup cảnh báo', async () => {
+  const { page, browser } = await openApp({ speech: 'fake', hash: '#/day/1' });
+  try {
+    await page.evaluate(() => { window.speechSynthesis.getVoices = () => []; window.speechSynthesis.onvoiceschanged(); });
+    await page.click('#phT .say'); await page.waitForTimeout(100);
+    assert.strictEqual((await spoken(page)).length, 1);
+    assert.ok(!(await page.$eval('#toast', (t) => t.classList.contains('show'))));
+  } finally { await browser.close(); }
+});
+
+test('trình duyệt không đọc được giọng nói: mới hiện thông báo, transcript mở sẵn, không có nút đọc', async () => {
+  const { page, browser, errors } = await openApp({ speech: 'none', hash: '#/day/1' });
+  try {
+    assert.ok(await page.$('.no-audio'));
+    assert.strictEqual(await page.$('#ttsAll'), null);
+    assert.ok(await page.$eval('#ts', (t) => t.classList.contains('open')));
+    assert.strictEqual(await page.$$eval('audio', (a) => a.filter((x) => !x.getAttribute('src')).length), 0);
     assert.deepStrictEqual(errors, []);
   } finally { await browser.close(); }
 });
