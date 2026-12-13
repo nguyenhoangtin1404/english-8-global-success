@@ -85,35 +85,89 @@
   function onLeave(fn) { cleanups.push(fn); }
   function leavePage() { cleanups.splice(0).forEach(function (f) { try { f(); } catch (e) {} }); if (window.speechSynthesis) speechSynthesis.cancel(); document.onkeydown = null; }
 
-  /* ---------- audio cụm từ (Cole) + dự phòng giọng trình duyệt ---------- */
-  var voice = null, player = new Audio();
-  function pickVoice() {
-    if (!('speechSynthesis' in window)) return;
-    var vs = speechSynthesis.getVoices().filter(function (v) { return /^en[-_]US/i.test(v.lang); });
-    voice = vs.filter(function (v) { return /natural|online|google/i.test(v.name); })[0] || vs[0] || null;
+  /* ---------- âm thanh: ưu tiên giọng đọc của máy; mp3 chỉ dùng khi trình duyệt không đọc được ---------- */
+  var voices = [], player = new Audio();
+  function canSpeak() { return 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window; }
+  function pickVoice() {   // giọng tiếng Anh, en-US trước, giọng tự nhiên/online trước
+    if (!canSpeak()) return;
+    var en = speechSynthesis.getVoices().filter(function (v) { return /^en([-_]|$)/i.test(v.lang); });
+    function score(v) { return (/^en[-_]US/i.test(v.lang) ? 2 : 0) + (/natural|online|google/i.test(v.name) ? 1 : 0); }
+    voices = en.sort(function (a, b) { return score(b) - score(a); });
   }
-  if ('speechSynthesis' in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+  if (canSpeak()) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
   function playPhrase(src, text, rate, onend) {   // onend: gọi khi đọc xong (dùng cho "Nghe tất cả")
     rate = rate || 1;
     player.onended = player.onerror = null;
     if (onend) { var cb = onend, fired = false; onend = function () { if (!fired) { fired = true; cb(); } }; }
-    if (src) {
-      player.pause(); player.src = src; player.playbackRate = rate;
-      if (onend) player.onended = player.onerror = function () { player.onended = player.onerror = null; onend(); };
-      player.play().catch(function () { player.onended = player.onerror = null; tts(text, rate, onend); });
-      return;
-    }
-    tts(text, rate, onend);
+    if (canSpeak() || !src) { tts(text, rate, onend); return; }
+    player.pause(); player.src = src; player.playbackRate = rate;
+    if (onend) player.onended = player.onerror = function () { player.onended = player.onerror = null; onend(); };
+    player.play().catch(function () { player.onended = player.onerror = null; toast('Không phát được audio'); if (onend) onend(); });
+  }
+  function utter(text, rate, who) {   // who: thứ tự người nói (0, 1, …) → đổi giọng, nếu máy chỉ có 1 giọng thì đổi cao độ
+    if (!voices.length) pickVoice();
+    var u = new SpeechSynthesisUtterance(String(text).replace(/\.\.\.|…/g, ' ').replace(/’/g, "'"));
+    var k = who > 0 ? who : 0, v = voices.length ? voices[k % voices.length] : null;
+    u.lang = v ? v.lang : 'en-US'; u.rate = 0.9 * rate; if (v) u.voice = v;
+    u.pitch = voices.length > 1 ? (k >= voices.length ? 0.85 : 1) : [1, 0.8, 1.2][k % 3];
+    return u;
   }
   function tts(text, rate, onend) {
-    if (!('speechSynthesis' in window)) { toast('Trình duyệt không hỗ trợ đọc giọng nói'); if (onend) onend(); return; }
-    if (!voice) toast('Máy chưa có giọng tiếng Anh (en-US) – âm thanh có thể sai. Cài thêm trong Cài đặt › Giọng nói của Windows.');
+    if (!canSpeak()) { toast('Trình duyệt không hỗ trợ đọc giọng nói'); if (onend) onend(); return; }
     speechSynthesis.cancel();
-    var u = new SpeechSynthesisUtterance(String(text).replace(/\.\.\.|…/g, ' ').replace(/’/g, "'"));
-    u.lang = 'en-US'; u.rate = 0.9 * rate; if (voice) u.voice = voice; if (onend) u.onend = onend;
+    var u = utter(text, rate, 0); if (onend) u.onend = u.onerror = onend;
     speechSynthesis.speak(u);
   }
-  onLeave(function () {});
+  // Đọc cả đoạn: tách từng câu (máy hay ngắt khi câu quá dài), bỏ nhãn "Tên:" đầu dòng, mỗi người nói một giọng.
+  function scriptParts(text) {
+    var parts = [], who = [], k = 0;   // giống scripts/tts-jobs.js: dòng không nhãn nói tiếp người trước
+    String(text || '').split(/\n+/).forEach(function (line) {
+      line = line.trim(); if (!line) return;
+      var m = /^([A-Z][^:]{0,40}):\s+(.*)$/.exec(line);
+      if (m) {
+        var name = m[1].split(',')[0].trim();
+        k = who.indexOf(name); if (k < 0) k = who.push(name) - 1;
+        if (m[1].indexOf(',') >= 0) parts.push({ text: m[1].trim() + '.', who: k });   // "Mia, 14, Australia:" → đọc phần tự giới thiệu
+        line = m[2];
+      }
+      (line.match(/[^.!?]+[.!?]+["'’”)]*|[^.!?]+$/g) || []).forEach(function (x) { x = x.trim(); if (x) parts.push({ text: x, who: k }); });
+    });
+    return parts;
+  }
+  function readAloud(text, getRate, onstop) {   // trả về hàm dừng
+    var parts = scriptParts(text), i = 0, live = true;
+    function stop() { if (!live) return; live = false; speechSynthesis.cancel(); if (onstop) onstop(); }
+    function next() {
+      if (!live) return;
+      if (i >= parts.length) { live = false; if (onstop) onstop(); return; }
+      var p = parts[i++], u = utter(p.text, getRate(), p.who);
+      u.onend = function () { if (live) setTimeout(next, 250); };
+      u.onerror = function () { if (live) { live = false; if (onstop) onstop(); } };   // bị câu khác chen ngang: chỉ về trạng thái nghỉ
+      speechSynthesis.speak(u);
+    }
+    speechSynthesis.cancel(); next();
+    return stop;
+  }
+  function ttsBlock() {
+    return '<div class="ph-tools"><button type="button" class="btn" id="ttsAll" aria-pressed="false">' + ic('play') + 'Đọc cả đoạn</button>' +
+      seg('ttsSpd', [['1', '1×'], ['0.75', '0.75×']], '1', 'Tốc độ đọc cả đoạn') + '</div>' +
+      '<p class="meta" style="margin:0 0 var(--s-2)">Giọng đọc có sẵn trên máy của bạn – mỗi máy có thể nghe hơi khác.</p>';
+  }
+  function bindTts(text, beforePlay) {   // nút "Đọc cả đoạn" + tốc độ
+    var btn = $('#ttsAll'); if (!btn) return function () {};
+    var rate = 1, stopFn = null;
+    function idle() { stopFn = null; btn.innerHTML = ic('play') + 'Đọc cả đoạn'; btn.setAttribute('aria-pressed', 'false'); }
+    function stop() { if (stopFn) stopFn(); }
+    bindSeg('ttsSpd', function (v) { rate = +v; });
+    btn.onclick = function () {
+      if (stopFn) { stop(); return; }
+      if (beforePlay) beforePlay();
+      btn.innerHTML = ic('square', 'fill') + 'Dừng'; btn.setAttribute('aria-pressed', 'true');
+      stopFn = readAloud(text, function () { return rate; }, idle);
+    };
+    onLeave(stop);
+    return stop;
+  }
 
   /* ---------- SRS (ôn ngắt quãng kiểu Leitner) ---------- */
   function allCards() { var a = []; DAYS.forEach(function (d) { (d.phrases || []).forEach(function (p, i) { a.push({ key: d.day + '-' + i, day: d.day, i: i, en: p[0], vn: p[1], src: d.phrase_audio && d.phrase_audio[i] }); }); }); return a; }
@@ -743,14 +797,15 @@
       recorderBlock() + '<div class="checks" style="margin-top:10px">' + checks.map(function (c, i) {
         return '<label><input type="checkbox" data-k="checks" data-i="' + i + '"' + ((st.checks || [])[i] ? ' checked' : '') + '> ' + c + '</label>';
       }).join('') + '</div>' + (d.criteria ? '<div class="tip"><b class="h">Tiêu chí bài tổng hợp</b>' + esc(d.criteria.replace(/^Tiêu chí bài tổng hợp:\s*/, '')) + '</div>' : ''));
-    var rd = !!d.reading;
+    var rd = !!d.reading, speak = canSpeak(), mp3 = !speak && d.audio, canHear = speak || !!d.audio;
     h += card(5, rd ? 'Đọc rồi nghe — trả lời 3 câu hỏi' : 'Nghe — trả lời 3 câu hỏi',
-      rd ? 'Đọc kỹ đoạn văn một lần, rồi nghe lại chính đoạn đó (nếu có audio) và trả lời câu hỏi.' : d.audio ? 'Lần 1: không nhìn transcript (dùng tốc độ 0.75× nếu cần). Lần 2: mở transcript để kiểm tra.' : 'Đọc to đoạn hội thoại/đoạn văn rồi trả lời câu hỏi.',
+      rd ? 'Đọc kỹ đoạn văn một lần, rồi nghe lại chính đoạn đó và trả lời câu hỏi.' : canHear ? 'Lần 1: không nhìn transcript (dùng tốc độ 0.75× nếu cần). Lần 2: mở transcript để kiểm tra.' : 'Đọc to đoạn hội thoại/đoạn văn rồi trả lời câu hỏi.',
       (rd ? '<div class="reading" lang="en">' + esc(d.reading) + '</div>' : '') +
-      (d.audio ? '<div class="sub-h"><span>Tốc độ bài nghe</span>' + seg('spdSeg', [['n', '1×'], ['s', '0.75×']], 'n', 'Tốc độ bài nghe') + '</div>' + audioUI('lis', d.audio) +
-        (rd ? '' : '<button type="button" class="btn" id="tsBtn" aria-expanded="false" aria-controls="ts" style="margin-top:var(--s-3)">' + ic('book-open') + 'Hiện transcript</button>')
-        : '<p class="meta no-audio">' + ic('info') + 'Chưa có audio – ' + (rd ? 'đọc đoạn văn ở trên.' : 'đọc đoạn văn bên dưới.') + '</p>') +
-      (rd ? '' : '<div class="transcript' + (d.audio ? '' : ' open') + '" id="ts" lang="en">' + esc(d.transcript) + '</div>') +
+      (speak ? ttsBlock()
+        : mp3 ? '<div class="sub-h"><span>Tốc độ bài nghe</span>' + seg('spdSeg', [['n', '1×'], ['s', '0.75×']], 'n', 'Tốc độ bài nghe') + '</div>' + audioUI('lis', d.audio)
+        : '<p class="meta no-audio">' + ic('info') + 'Trình duyệt này không đọc được giọng nói – ' + (rd ? 'đọc to đoạn văn ở trên.' : 'đọc to đoạn văn bên dưới.') + '</p>') +
+      (canHear && !rd ? '<button type="button" class="btn" id="tsBtn" aria-expanded="false" aria-controls="ts" style="margin-top:var(--s-3)">' + ic('book-open') + 'Hiện transcript</button>' : '') +
+      (rd ? '' : '<div class="transcript' + (canHear ? '' : ' open') + '" id="ts" lang="en">' + esc(d.transcript) + '</div>') +
       '<div id="lsBox">' + d.questions.map(function (q, i) {
         return '<div class="q"><label for="ls' + i + '">' + (i + 1) + '. ' + esc(q) + '</label><input type="text" id="ls' + i + '" data-k="listen" data-i="' + i + '" value="' + esc((st.listen || [])[i] || '') + '"><div class="ans">' + ic('check') + ' ' + esc(d.listen_ans[i] || '') + '</div></div>';
       }).join('') + '</div><button type="button" class="btn" data-reveal="lsBox" id="lsReveal" aria-expanded="false">Xem đáp án</button>' +
@@ -786,11 +841,11 @@
     }
     $('#playAll').onclick = function () {
       if (queue) { stopQueue(); return; }
-      ph.pause(); heard(); queue = true; this.innerHTML = ic('square', 'fill') + 'Dừng'; playIdx(0);
+      ph.pause(); stopRead(); heard(); queue = true; this.innerHTML = ic('square', 'fill') + 'Dừng'; playIdx(0);
     };
-    $$('#phT .say').forEach(function (b) { b.onclick = function () { stopQueue(); heard(); var i = +b.getAttribute('data-i'); playPhrase(d.phrase_audio && d.phrase_audio[i], d.phrases[i][0], rate); }; });
+    $$('#phT .say').forEach(function (b) { b.onclick = function () { stopQueue(); stopRead(); heard(); var i = +b.getAttribute('data-i'); playPhrase(d.phrase_audio && d.phrase_audio[i], d.phrases[i][0], rate); }; });
     if (hasShadow) bindSeg('phMode', function (v) { ph.pause(); ph.src = v === 'shadow' ? d.audio_shadow : d.audio_phrases; ph.load(); ph.playbackRate = rate; });
-    ph.addEventListener('play', function () { stopQueue(); ph.playbackRate = rate; player.pause(); heard(); });
+    ph.addEventListener('play', function () { stopQueue(); stopRead(); ph.playbackRate = rate; player.pause(); heard(); });
     onLeave(stopQueue);
 
     // --- dịch: kiểm tra từng câu ---
@@ -809,7 +864,8 @@
       lis.addEventListener('loadedmetadata', function f() { lis.removeEventListener('loadedmetadata', f); if (ratio && lis.duration) lis.currentTime = ratio * lis.duration; if (playing) lis.play(); });
       lis.load();
     });
-    lis.addEventListener('play', function () { ph.pause(); stopQueue(); player.pause(); });
+    var stopRead = bindTts(d.transcript, function () { ph.pause(); stopQueue(); player.pause(); });
+    lis.addEventListener('play', function () { ph.pause(); stopQueue(); stopRead(); player.pause(); });
     onLeave(function () { player.pause(); });
     function showCmp() { if (!words($('#wr').value)) return; $('#cmpMine').textContent = $('#wr').value; $('#cmp').style.display = ''; }
     if ($('#tsBtn')) $('#tsBtn').onclick = function () { var o = $('#ts').classList.toggle('open'); this.innerHTML = ic('book-open') + (o ? 'Ẩn transcript' : 'Hiện transcript'); this.setAttribute('aria-expanded', o); if (o) showCmp(); };
@@ -1027,10 +1083,12 @@
     }
     var checks = ['Lần 1: đã ghi âm', 'Đã nghe lại, ghi lỗi', 'Lần 2: tốt hơn lần 1'];
     h = head(d, 'Khoảng 25 phút · đọc, nghe, viết, nói');
-    h += card(1, 'Đọc và nghe — trả lời 3 câu hỏi', d.audio ? 'Đọc đoạn văn, rồi nghe đoạn hội thoại.' : 'Đọc đoạn văn và đoạn hội thoại rồi trả lời.',
+    var speak = canSpeak(), mp3 = !speak && d.audio, canHear = speak || !!d.audio;
+    h += card(1, 'Đọc và nghe — trả lời 3 câu hỏi', canHear ? 'Đọc đoạn văn, rồi nghe đoạn hội thoại.' : 'Đọc đoạn văn và đoạn hội thoại rồi trả lời.',
       '<div class="reading" lang="en">' + esc(d.reading) + '</div>' +
-      (d.audio ? audioUI('lis', d.audio) : '<p class="meta no-audio">' + ic('info') + 'Chưa có audio – đọc đoạn hội thoại bên dưới.</p>') +
-      '<div class="transcript' + (d.audio ? '' : ' open') + '" id="ts" lang="en">' + esc(d.transcript) + '</div>' +
+      (speak ? ttsBlock() : mp3 ? audioUI('lis', d.audio) : '<p class="meta no-audio">' + ic('info') + 'Trình duyệt này không đọc được giọng nói – đọc to đoạn hội thoại bên dưới.</p>') +
+      (canHear ? '<button type="button" class="btn" id="tsBtn" aria-expanded="false" aria-controls="ts" style="margin-top:var(--s-3)">' + ic('book-open') + 'Hiện transcript</button>' : '') +
+      '<div class="transcript' + (canHear ? '' : ' open') + '" id="ts" lang="en">' + esc(d.transcript) + '</div>' +
       '<div id="lsBox">' + d.questions.map(function (q, i) {
         return '<div class="q"><label for="ls' + i + '">' + (i + 1) + '. ' + esc(q) + '</label><input type="text" id="ls' + i + '" data-k="listen" data-i="' + i + '" value="' + esc((st.listen || [])[i] || '') + '"><div class="ans">' + ic('check') + ' ' + esc(d.listen_ans[i] || '') + '</div></div>';
       }).join('') + '</div><button type="button" class="btn" data-reveal="lsBox" aria-expanded="false">Xem đáp án</button>');
@@ -1040,6 +1098,8 @@
     }).join('') + '</div>');
     h += footer(d); app.innerHTML = h; bindCommon(d);
     if ($('#lis')) bindAudioUI('lis');
+    bindTts(d.transcript);
+    if ($('#tsBtn')) $('#tsBtn').onclick = function () { var o = $('#ts').classList.toggle('open'); this.innerHTML = ic('book-open') + (o ? 'Ẩn transcript' : 'Hiện transcript'); this.setAttribute('aria-expanded', o); };
     bindRecorder(d, function (n) { var cb = $$('[data-k="checks"]', app)[0]; if (n >= 1 && cb && !cb.checked) { cb.checked = true; cb.dispatchEvent(new Event('change')); } });
     secnav(['Đọc/Nghe', 'Viết', 'Nói', 'Ghi chú'], function () { return [filled(st.listen, 3), words(st.write) > 0, filled(st.checks, 3), !!st.stars]; });
     onLeave(function () { player.pause(); });

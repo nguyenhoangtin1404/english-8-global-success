@@ -52,7 +52,11 @@ Trong transcript, nhãn `Tên:` ở đầu dòng chỉ dùng cho người nói. 
 
 Thiết kế chi tiết: `docs/superpowers/specs/2026-12-12-tieng-anh-8-design.md`.
 
-## Tạo audio bằng giọng đọc có sẵn của Windows
+## Âm thanh: giọng đọc của máy trước, file mp3 là tùy chọn
+
+App đọc bằng giọng có sẵn trên máy (Web Speech API) cho mọi phần: cụm từ, từ phát âm, flashcard và nút **Đọc cả đoạn** ở bài nghe. Nút này đọc từng câu, bỏ nhãn `Tên:` và đổi giọng hoặc cao độ theo người nói. File mp3 chỉ được dùng khi trình duyệt không đọc được giọng nói. Thông báo "không đọc được giọng nói" cũng chỉ hiện trong trường hợp đó. Vì vậy không bắt buộc phải tạo audio.
+
+## (Tùy chọn) Tạo audio bằng giọng đọc có sẵn của Windows
 
 Cần:
 
